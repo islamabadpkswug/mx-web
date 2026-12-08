@@ -23,6 +23,12 @@ BLOCKED_RE = re.compile('\\b5\\.7\\.\\d+\\b|spamhaus|blocked|blacklist|block ?li
 
 def _dead_text(code, text):
     return 500 <= code < 600 and bool(DEAD_RE.search(text)) and (not BLOCKED_RE.search(text))
+CONTROL_DENIED_RE = re.compile('\\brecipient\\b[^\\n]{0,120}?\\b(denied|refused)\\b', re.I)
+
+def _control_refused(code, text):
+    if _dead_text(code, text):
+        return True
+    return code in (550, 553) and bool(CONTROL_DENIED_RE.search(text)) and (not BLOCKED_RE.search(text))
 
 def smtp_probe(addr, timeout=20):
     try:
@@ -38,7 +44,9 @@ def _probe(addr, timeout):
     dom = addr.rsplit('@', 1)[-1]
     st, ans = R.query(dom, 'MX')
     if st == R.NXDOMAIN:
-        return ('dead', f'{dom} does not exist in DNS (NXDOMAIN)')
+        if R.confirm_negative(dom, 'MX', R.NXDOMAIN):
+            return ('dead', f'{dom} does not exist in DNS (NXDOMAIN, confirmed over HTTPS)')
+        return ('unknown', f'{dom}: system resolver said NXDOMAIN, DNS over HTTPS did not confirm it (or this PC is offline)')
     exch = [(a.preference, str(a.exchange).rstrip('.')) for a in ans or []]
     if exch and all((h == '' for _, h in exch)):
         return ('dead', f'{dom} publishes a null MX (RFC 7505): it accepts no mail')
@@ -47,7 +55,9 @@ def _probe(addr, timeout):
         if st == R.NOANSWER:
             sa, aa = R.query(dom, 'A')
             if sa == R.NXDOMAIN or (sa == R.NOANSWER and (not aa)):
-                return ('dead', f'{dom} has no MX and no A record: mail cannot be delivered')
+                if R.confirm_negative(dom, 'MX', R.NOANSWER) and R.confirm_negative(dom, 'A', sa):
+                    return ('dead', f'{dom} has no MX and no A record: mail cannot be delivered (confirmed over HTTPS)')
+                return ('unknown', f'{dom}: no MX and no A from the system resolver, DNS over HTTPS did not confirm (or this PC is offline)')
             if sa != R.OK:
                 return ('unknown', f'A lookup for {dom}: {sa}')
             hosts = [dom]
@@ -101,7 +111,7 @@ def _probe(addr, timeout):
             if c1 in (250, 251):
                 if c2 in (250, 251):
                     return ('catch_all', line)
-                return ('exists' if _dead_text(c2, t2) else 'unknown', line)
+                return ('exists' if _control_refused(c2, t2) else 'unknown', line)
             if _dead_text(c1, t1):
                 return ('dead', line)
             return ('unknown', line)
